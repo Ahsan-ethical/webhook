@@ -49,8 +49,21 @@ export async function POST(req: Request, { params }: { params: Promise<{ botId: 
 
   const token = decryptChildToken(record.encryptedToken);
   if (typeof message.text === "string" && message.text.startsWith("/start")) {
-    await bots.updateOne({ _id: record._id, telegramOwnerId: fromId }, {
+    const activation = await bots.updateOne({ _id: record._id, telegramOwnerId: fromId }, {
       $set: { chatId, status: "active", lastError: null },
+    });
+    if (activation.matchedCount !== 1) {
+      console.error("Child bot activation update matched no record", {
+        recordId: record._id.toString(),
+        telegramBotId: record.telegramBotId ?? null,
+        username: record.username ?? null,
+      });
+      return new Response("not found", { status: 404 });
+    }
+    console.info("Child bot activated", {
+      recordId: record._id.toString(),
+      telegramBotId: record.telegramBotId ?? null,
+      username: record.username ?? null,
     });
     const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
