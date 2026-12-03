@@ -28,27 +28,55 @@ function decryptChildToken(payload: string): string {
 }
 
 export async function POST(req: Request, { params }: { params: Promise<{ botId: string }> }) {
-  if (!SECRET || !MONGODB_URI) return new Response("server misconfigured", { status: 500 });
-  if (!safeEqual(req.headers.get("x-telegram-bot-api-secret-token") ?? "", SECRET)) return new Response("forbidden", { status: 403 });
-
   const { botId } = await params;
-  if (!ObjectId.isValid(botId)) return new Response("not found", { status: 404 });
+  if (!SECRET || !MONGODB_URI) {
+    console.error("[tg/child] request rejected: server misconfigured", { recordId: botId, secretConfigured: Boolean(SECRET), mongoConfigured: Boolean(MONGODB_URI) });
+    return new Response("server misconfigured", { status: 500 });
+  }
+  if (!safeEqual(req.headers.get("x-telegram-bot-api-secret-token") ?? "", SECRET)) {
+    console.warn("[tg/child] request rejected: invalid webhook secret", { recordId: botId });
+    return new Response("forbidden", { status: 403 });
+  }
+
+  if (!ObjectId.isValid(botId)) {
+    console.warn("[tg/child] request rejected: invalid record id", { recordId: botId });
+    return new Response("not found", { status: 404 });
+  }
   let update: any;
   try { update = await req.json(); }
-  catch { return new Response("bad request", { status: 400 }); }
+  catch {
+    console.warn("[tg/child] request rejected: invalid JSON", { recordId: botId });
+    return new Response("bad request", { status: 400 });
+  }
+  const updateId = update?.update_id ?? null;
 
   const message = update?.message;
   const fromId = String(message?.from?.id ?? "");
   const chatId = String(message?.chat?.id ?? "");
-  if (!message || !fromId || !chatId) return new Response("ok");
+  const isStartCommand = typeof message?.text === "string" && message.text.startsWith("/start");
+  if (!message || !fromId || !chatId) {
+    console.info("[tg/child] update ignored: no usable message", { updateId, recordId: botId, updateType: message ? "message_without_sender_or_chat" : "other" });
+    return new Response("ok");
+  }
 
   const database = await db();
   const bots = database.collection("bots");
-  const record = await bots.findOne({ _id: new ObjectId(botId), telegramOwnerId: fromId });
-  if (!record?.encryptedToken) return new Response("forbidden", { status: 403 });
+  const record = await bots.findOne({ _id: new ObjectId(botId) });
+  const ownerMatches = Boolean(record && String(record.telegramOwnerId) === fromId);
+  if (!record || !ownerMatches || !record.encryptedToken) {
+    console.warn("[tg/child] update rejected: bot record or owner check failed", {
+      updateId,
+      recordId: botId,
+      recordFound: Boolean(record),
+      ownerMatches,
+      tokenPresent: Boolean(record?.encryptedToken),
+    });
+    return new Response("forbidden", { status: 403 });
+  }
 
   const token = decryptChildToken(record.encryptedToken);
-  if (typeof message.text === "string" && message.text.startsWith("/start")) {
+  if (isStartCommand) {
+    console.info("[tg/child] /start accepted", { updateId, recordId: botId, telegramBotId: record.telegramBotId ?? null, username: record.username ?? null, ownerMatches });
     const activation = await bots.updateOne({ _id: record._id, telegramOwnerId: fromId }, {
       $set: { chatId, status: "active", lastError: null },
     });
@@ -57,10 +85,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ botId: 
         recordId: record._id.toString(),
         telegramBotId: record.telegramBotId ?? null,
         username: record.username ?? null,
+        updateId,
       });
       return new Response("not found", { status: 404 });
     }
-    console.info("Child bot activated", {
+    console.info("[tg/child] Child bot activated", {
+      updateId,
       recordId: record._id.toString(),
       telegramBotId: record.telegramBotId ?? null,
       username: record.username ?? null,
@@ -70,7 +100,14 @@ export async function POST(req: Request, { params }: { params: Promise<{ botId: 
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, text: "Your StoreIt storage bot is ready. You can return to StoreIt and upload files." }),
     });
-    if (!response.ok) console.warn("Could not send child bot welcome message", botId);
+    if (!response.ok) console.warn("[tg/child] could not send welcome message", { recordId: botId, httpStatus: response.status });
+  } else {
+    console.info("[tg/child] message ignored: not a /start command", {
+      updateId,
+      recordId: botId,
+      telegramBotId: record.telegramBotId ?? null,
+      username: record.username ?? null,
+    });
   }
   return new Response("ok");
 }

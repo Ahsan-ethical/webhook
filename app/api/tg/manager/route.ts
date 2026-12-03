@@ -49,9 +49,14 @@ async function handleManagedBot(update: any) {
   const creatorId = String(event?.user?.id ?? "");
   const botId = String(event?.bot?.id ?? "");
   const username = String(event?.bot?.username ?? "").replace(/^@/, "").toLowerCase();
-  if (!creatorId || !botId || !username) return;
+  if (!creatorId || !botId || !username) {
+    console.warn("[tg/manager] managed_bot update missing required identity fields", { updateId: update?.update_id ?? null });
+    return;
+  }
+  console.info("[tg/manager] managed_bot received", { updateId: update?.update_id ?? null, creatorId, botId, username });
 
   const bots = (await db()).collection("bots");
+  let matchMethod = "suggested_username";
   let record = await bots.findOne({
     suggestedUsername: username,
     telegramOwnerId: creatorId,
@@ -62,19 +67,30 @@ async function handleManagedBot(update: any) {
   // confirming. In that case use their verified Telegram ID; StoreIt allows
   // only one unexpired pending bot request per linked Telegram account.
   if (!record) {
+    matchMethod = "telegram_owner_id_fallback";
     record = await bots.findOne(
       { telegramOwnerId: creatorId, status: "pending_creation", expiresAt: { $gt: new Date() } },
       { sort: { createdAt: -1 } },
     );
   }
   if (!record) {
-    console.warn("Unmatched managed bot update", { botId, username, creatorId });
+    console.warn("[tg/manager] Unmatched managed bot update", { updateId: update?.update_id ?? null, botId, username, creatorId });
     return;
   }
 
+  console.info("[tg/manager] pending bot record matched", {
+    updateId: update?.update_id ?? null,
+    recordId: record._id.toString(),
+    matchMethod,
+    recordStatus: record.status,
+    suggestedUsername: record.suggestedUsername,
+    username,
+  });
+  console.info("[tg/manager] getting managed bot token", { updateId: update?.update_id ?? null, botId });
   const tokenResult = await telegram("getManagedBotToken", TOKEN, { user_id: event.bot.id });
+  console.info("[tg/manager] managed bot token retrieved", { updateId: update?.update_id ?? null, botId, tokenPresent: Boolean(tokenResult) });
   const encryptedToken = encryptChildToken(tokenResult);
-  await bots.updateOne({ _id: record._id }, {
+  const writeResult = await bots.updateOne({ _id: record._id }, {
     $set: {
       telegramBotId: botId,
       username,
@@ -83,10 +99,21 @@ async function handleManagedBot(update: any) {
       lastError: null,
     },
   });
+  console.info("[tg/manager] bot record updated", {
+    updateId: update?.update_id ?? null,
+    recordId: record._id.toString(),
+    matchedCount: writeResult.matchedCount,
+    modifiedCount: writeResult.modifiedCount,
+    status: "awaiting_start",
+    username,
+  });
+  if (writeResult.matchedCount !== 1) throw new Error("Managed bot database update matched no record");
 
   try {
+    const childWebhookUrl = `${WEBHOOK_BASE_URL}/api/tg/bot/${record._id.toString()}`;
+    console.info("[tg/manager] registering child webhook", { updateId: update?.update_id ?? null, botId, recordId: record._id.toString(), childWebhookUrl });
     await telegram("setWebhook", tokenResult, {
-      url: `${WEBHOOK_BASE_URL}/api/tg/bot/${record._id.toString()}`,
+      url: childWebhookUrl,
       allowed_updates: ["message"],
       secret_token: SECRET,
     });
@@ -96,7 +123,7 @@ async function handleManagedBot(update: any) {
     });
     throw error;
   }
-  console.info("Child bot provisioned", { botId, username, recordId: record._id.toString() });
+  console.info("[tg/manager] Child bot provisioned", { updateId: update?.update_id ?? null, botId, username, recordId: record._id.toString(), childWebhookUrl: `${WEBHOOK_BASE_URL}/api/tg/bot/${record._id.toString()}` });
 }
 
 async function handleUpdate(update: any) {
@@ -121,8 +148,9 @@ export async function POST(req: Request) {
   let update: any;
   try { update = await req.json(); }
   catch { return new Response("bad request", { status: 400 }); }
+  console.info("[tg/manager] request accepted", { updateId: update?.update_id ?? null, updateType: update?.managed_bot ? "managed_bot" : update?.message ? "message" : "other" });
   waitUntil(handleUpdate(update).catch((error) => {
-    console.error("Telegram update failed", update?.update_id, error instanceof Error ? error.message : "unknown error");
+    console.error("[tg/manager] Telegram update failed", update?.update_id ?? null, error instanceof Error ? error.message : "unknown error");
   }));
   return new Response("ok");
 }
